@@ -9,16 +9,19 @@
 /// Statistics are printed at the end.
 use std::{
     sync::{
-        Arc,
         atomic::{AtomicU64, Ordering},
+        Arc,
     },
     time::{Duration, Instant},
 };
 
 use clap::Parser;
+use comms::command::{JoinPayload, NickPayload, SayPayload, UserCommand};
 use futures::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio_util::codec::{Framed, LinesCodec};
+
+// ── CLI ───────────────────────────────────────────────────────────────────────
 
 #[derive(Parser)]
 #[command(
@@ -47,6 +50,8 @@ struct Cli {
     rooms: usize,
 }
 
+// ── Stats ─────────────────────────────────────────────────────────────────────
+
 struct Stats {
     connected: AtomicU64,
     failed: AtomicU64,
@@ -63,6 +68,12 @@ impl Stats {
             received: AtomicU64::new(0),
         })
     }
+}
+
+// ── Bot ───────────────────────────────────────────────────────────────────────
+
+fn encode(cmd: &UserCommand) -> String {
+    serde_json::to_string(cmd).unwrap()
 }
 
 async fn run_bot(
@@ -82,10 +93,9 @@ async fn run_bot(
     };
     stats.connected.fetch_add(1, Ordering::Relaxed);
 
-    let codec = LinesCodec::new_with_max_length(8192);
-    let (mut sink, mut source) = Framed::new(stream, codec).split();
+    let (mut sink, mut source) = Framed::new(stream, LinesCodec::new_with_max_length(8192)).split();
 
-    // Drain incoming messages in background
+    // Drain incoming messages in the background
     let stats2 = Arc::clone(&stats);
     let _rx = tokio::spawn(async move {
         while let Some(Ok(_)) = source.next().await {
@@ -94,10 +104,8 @@ async fn run_bot(
     });
 
     let nick = format!("bot_{:05}", id);
-    let nick_msg = serde_json::json!({"type":"nick","name": nick}).to_string();
-    let join_msg = serde_json::json!({"type":"join","room": room}).to_string();
-    let _ = sink.send(nick_msg).await;
-    let _ = sink.send(join_msg).await;
+    let _ = sink.send(encode(&UserCommand::Nick(NickPayload { name: nick.clone() }))).await;
+    let _ = sink.send(encode(&UserCommand::Join(JoinPayload { room }))).await;
 
     let deadline = Instant::now() + duration;
     let mut ticker = tokio::time::interval(interval);
@@ -107,24 +115,24 @@ async fn run_bot(
         if Instant::now() >= deadline {
             break;
         }
-        let msg =
-            serde_json::json!({"type":"say","text": format!("ping from {}", nick)}).to_string();
+        let msg = encode(&UserCommand::Say(SayPayload {
+            text: format!("ping from {}", nick),
+        }));
         if sink.send(msg).await.is_err() {
             break;
         }
         stats.sent.fetch_add(1, Ordering::Relaxed);
     }
 
-    let _ = sink
-        .send(serde_json::json!({"type":"quit"}).to_string())
-        .await;
+    let _ = sink.send(encode(&UserCommand::Quit)).await;
 }
+
+// ── Entry point ───────────────────────────────────────────────────────────────
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
-    // Raise file descriptor limit if possible
     #[cfg(unix)]
     {
         let limit = libc::rlimit {
@@ -139,7 +147,7 @@ async fn main() -> anyhow::Result<()> {
     let interval = Duration::from_millis(cli.interval_ms);
 
     println!(
-        "Starting {} bots → {} for {}s ...",
+        "Starting {} bots → {} for {}s …",
         cli.clients, cli.server, cli.duration
     );
     let start = Instant::now();
@@ -147,15 +155,14 @@ async fn main() -> anyhow::Result<()> {
     let mut handles = Vec::with_capacity(cli.clients);
     for i in 0..cli.clients {
         let room = format!("room-{}", i % cli.rooms);
-        let h = tokio::spawn(run_bot(
+        handles.push(tokio::spawn(run_bot(
             i,
             cli.server.clone(),
             duration,
             interval,
             room,
             Arc::clone(&stats),
-        ));
-        handles.push(h);
+        )));
         // Stagger connections slightly to avoid thundering-herd
         if i % 100 == 99 {
             tokio::time::sleep(Duration::from_millis(50)).await;
