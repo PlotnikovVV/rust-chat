@@ -1,3 +1,3 @@
 [workspace]
-members = ["client", "server", "loadtest"]
+members = ["comms", "client", "server", "loadtest"]
 resolver = "2"
